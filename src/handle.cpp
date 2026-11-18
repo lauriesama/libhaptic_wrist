@@ -63,20 +63,20 @@ boost::optional<handle_type> Handle::getHandle() const {
 
     handle_type current_joy;
     // BLUETOOTHCTL
-    // // Bumper
-    // current_joy(0) = joy_buttons_[4]; 
-    // // Trigger
-    // current_joy(1) = joy_buttons_[5];   
-    // // x
-    // current_joy(2) = joy_buttons_[1];   
-
-    // SIXAXIS
     // Bumper
-    current_joy(0) = joy_buttons_[10]; 
+    current_joy(0) = joy_buttons_[4]; 
     // Trigger
-    current_joy(1) = joy_buttons_[8];   
+    current_joy(1) = joy_buttons_[5];   
     // x
-    current_joy(2) = joy_buttons_[14];   
+    current_joy(2) = joy_buttons_[0] || joy_buttons_[9];   
+
+    // // SIXAXIS
+    // // Bumper
+    // current_joy(0) = joy_buttons_[10]; 
+    // // Trigger
+    // current_joy(1) = joy_buttons_[8];   
+    // // x or down to cancel an episode
+    // current_joy(2) = joy_buttons_[14] || joy_buttons_[6];   
 
     return current_joy;
 }
