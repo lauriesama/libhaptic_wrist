@@ -1,10 +1,33 @@
 # Configuration for serial direct drive Z-Y-Z wrist
 
 moteus:
-  kd: [0.12, 0.08, 0.003]
   transport_type: "usb" # one of usb or pcie
-  transport_usb: "/dev/serial/by-id/usb-mjbots_fdcanusb_5B75C352-if00"
+  transport_usb: "/dev/serial/by-id/usb-mjbots_fdcanusb_B08BFF1B-if01"
   transport_pcie: "can3"
+  # C1 encoders are single-turn: place the wrist at its neutral pose before starting,
+  # the current position is declared 0 on every startup
+  zero_on_start: true
+  # true: hold/position targets are sent to moteus and its ~30 kHz PID (kp/kd below) does the
+  # holding; feedforward torque carries gravity comp only. false: software PD in the library.
+  firmware_hold: true
+  # Multiplier on firmware kd for any motor that currently has no position target (released wrist,
+  # free trigger). kp is always scaled to 0 on those motors so the hold gains cannot fight the user.
+  free_kd_scale: 0.25
+  # Firmware-side PID per motor, output side: kp [Nm/rev], kd [Nm/(rev/s)].
+  # With firmware_hold false, position=NaN is commanded so kp only acts as a local stiffness.
+  # sign (1 or -1) flips the motor's output direction; convention is up/right = positive.
+  # reduction is motor turns per output turn (10 => 10:1 reducer); moteus then reports position,
+  # velocity, torque and limits on the output side.
+  # max_torque [Nm, output side] is a firmware clamp on every command, independent of any gain.
+  # position_min_pi/max_pi are output angles in multiples of pi (0.5 = 90 deg), relative to the
+  # startup zero; .nan disables. Order must be wrist Z1, Y2, Z3, then the auxiliary trigger motor.
+  motors:
+    - {id: 1, sign: -1, reduction: 10, max_torque: 4.0, kp: 400.0, kd: 2.4,  position_min_pi: -0.5,  position_max_pi: 0.5}
+    - {id: 2, sign: 1,  reduction: 5,  max_torque: 2.0, kp: 200.0, kd: 1.2,  position_min_pi: -0.5,  position_max_pi: 0.5}
+    # 3 and 4 start pointed fully down; max from scripts/find_limits.py (1 deg inside the hard stop),
+    # min kept a few degrees below the startup pose so a slight sag at startup doesn't fault (moteus 39)
+    - {id: 3, sign: 1,  reduction: 10, max_torque: 2.0, kp: 96.0,  kd: 0.48, position_min_pi: -0.02,   position_max_pi: 0.3019}
+    - {id: 4, sign: -1, reduction: 10, max_torque: 2.5, kp: 96.0,  kd: 0.48, position_min_pi: -0.0038, position_max_pi: 0.3534}
 
 
 kinematics:
@@ -19,20 +42,39 @@ kinematics:
     - [1, 0, 0, 0]
     - [0, 0, 0, 1]
 
+# joint -> motor map. Motor direction is already normalised via moteus.motors[].sign,
+# so joint space equals motor space.
 j2mp:
-  - [-1.0, 0, 0]
-  - [0, 1.0, 0,]
-  - [0, 0, -1.0]
+  - [1.0, 0, 0]
+  - [0, 1.0, 0]
+  - [0, 0, 1.0]
 
 home: [0.0, 0.0, 0.0]
 
+# output-side joint gains: kp [Nm/rad], kd [Nm/(rad/s)]. Only used when moteus.firmware_hold is false.
 joint_position_controller:
-  kp: [3.2, 1.5, 0.2]
-  kd: [0.12, 0.05, 0.005]
+  kp: [4.0, 4.0, 1.0]
+  kd: [0.05, 0.05, 0.01]
 
 orientation_controller:
   kp: 8.0
   kd: 0.08
+
+# trigger (moteus id 4) hold, torque = kp * error - kd * velocity, output side.
+# Only used when moteus.firmware_hold is false.
+aux_position_controller:
+  kp: 1.0
+  kd: 0.01
+
+# Trigger follows J3 (HapticWrist::followAux). Squeezing it away from J3 is resisted by a one-sided
+# spring that is light while J3 is slow and firmer while J3 moves fast, so a released trigger snaps back.
+aux_follow:
+  squeeze_sign: 1          # +1/-1, measure with scripts/find_squeeze_direction.py
+  squeeze_kp_scale: 0.06   # fraction of motor 4 kp on the squeeze side, J3 slow (0.06 * 96 Nm/rev ~ 0.92 Nm/rad)
+  squeeze_kp_scale_fast: 0.4 # same, J3 fast (~6.1 Nm/rad)
+  squeeze_preload: 0.2     # [Nm] constant return push while squeezed so a released trigger beats friction
+  slow_velocity: 0.12      # [rad/s] J3 speed at or below which the trigger is squeezable
+  fast_velocity: 0.35      # [rad/s] J3 speed at or above which the trigger is fully stiff
 
 gravitycal:
   # base of wrist aligned with world frame

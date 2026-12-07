@@ -26,3 +26,6 @@ target_link_libraries(joint_move
     haptic_wrist
     pthread
 )
+
+add_executable(trigger_follow trigger_follow.cpp)
+target_link_libraries(trigger_follow haptic_wrist pthread)

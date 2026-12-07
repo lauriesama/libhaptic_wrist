@@ -48,6 +48,10 @@ jt_type HapticWrist::getTorque() {
     return impl->getTorque();
 }
 
+double HapticWrist::getAuxPosition() {
+    return impl->getAuxPosition();
+}
+
 void HapticWrist::setTriggerHaptics(uint8_t stiffness) {
     impl->setTriggerHaptics(stiffness);
 }
@@ -76,8 +80,32 @@ void HapticWrist::stop() {
     impl->stop();
 }
 
+bool HapticWrist::isRunning() const {
+    return impl->isRunning();
+}
+
 void HapticWrist::hold(bool hold) {
     impl->hold(hold);
+}
+
+void HapticWrist::holdAux(bool hold) {
+    impl->holdAux(hold);
+}
+
+void HapticWrist::followAux(bool follow) {
+    impl->followAux(follow);
+}
+
+void HapticWrist::setAuxSqueezeTorque(double torque) {
+    impl->setAuxSqueezeTorque(torque);
+}
+
+double HapticWrist::getAuxSqueeze() {
+    return impl->getAuxSqueeze();
+}
+
+void HapticWrist::setAuxTorque(double torque) {
+    impl->setAuxTorque(torque);
 }
 
 } // namespace haptic_wrist

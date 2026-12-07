@@ -39,6 +39,12 @@ HapticWristImpl::HapticWristImpl()
     joint_position_controller_ = std::make_unique<JointPositionController>(
         config.joint_position_controller.kp, config.joint_position_controller.kd, control_period_.count());
 
+    aux_kp_ = config.aux_position_controller.kp;
+    aux_kd_ = config.aux_position_controller.kd;
+    follow_cfg_ = config.aux_follow;
+    firmware_hold_ = config.moteus.firmware_hold;
+    free_kd_scale_ = config.moteus.free_kd_scale;
+
     // Transformation matrices for motor/joint conversions
     jtmp_matrix_ = config.j2mp;
     mtjp_matrix_ = jtmp_matrix_.inverse();
@@ -46,12 +52,14 @@ HapticWristImpl::HapticWristImpl()
     // Configure Moteus controllers for TORQUE control
     moteus::Controller::Options options_common;
     auto& pf = options_common.position_format;
-    pf.position = moteus::kIgnore;
-    pf.velocity = moteus::kIgnore; // Defaults to zero, no need to send
+    // NaN position means "hold wherever you are" so this is harmless when not in firmware hold
+    pf.position = moteus::kFloat;
+    pf.velocity = moteus::kFloat; // trigger velocity feedforward while following J3
     pf.feedforward_torque = moteus::kFloat;
-    // defaults to one, modify the kp and kd directly
-    pf.kd_scale = moteus::kIgnore; 
-    pf.kp_scale = moteus::kIgnore; 
+    pf.maximum_torque = moteus::kFloat;
+    // scaled per command: kp only when a position target is sent, kd reduced on free motors
+    pf.kd_scale = moteus::kFloat;
+    pf.kp_scale = moteus::kFloat;
     
     auto& qf = options_common.query_format;
     qf.voltage = moteus::kIgnore;
@@ -68,28 +76,51 @@ HapticWristImpl::HapticWristImpl()
     }
     options_common.transport = transport_;
 
-    controllers_ = {
-        std::make_shared<moteus::Controller>([&]() { auto opts = options_common; opts.id = 1; return opts; }()),
-        std::make_shared<moteus::Controller>([&]() { auto opts = options_common; opts.id = 2; return opts; }()),
-        std::make_shared<moteus::Controller>([&]() { auto opts = options_common; opts.id = 3; return opts; }())
-    };
+    if (config.moteus.motors.size() < kNumWristMotors) {
+        throw std::runtime_error("moteus.motors must list at least the 3 wrist motors.");
+    }
+    for (const auto& m : config.moteus.motors) {
+        auto opts = options_common;
+        opts.id = m.id;
+        controllers_.push_back(std::make_shared<moteus::Controller>(opts));
+        controller_ids_.push_back(m.id);
+        max_torques_.push_back(m.max_torque);
+    }
 
     // Set moteus params and initialize motors to a stopped state
-    size_t i = 0;
-    for (auto& c : controllers_) {
+    for (size_t i = 0; i < controllers_.size(); ++i) {
+        auto& c = controllers_[i];
+        const auto& m = config.moteus.motors[i];
         c->DiagnosticWrite("tel stop\n");
         c->DiagnosticFlush();
-        std::ostringstream ostr;
-        ostr << "conf set servo.pid_position.kp " << 0;
-        c->DiagnosticCommand(ostr.str());
-        ostr << "conf set servo.pid_position.ki " << 0;
-        c->DiagnosticCommand(ostr.str());
-        ostr << "conf set servo.pid_position.kd " << config.moteus.kd(i);
-        c->DiagnosticCommand(ostr.str());
+        c->DiagnosticCommand(confSet("motor_position.output.sign", m.sign));
+        // moteus wants output turns per rotor turn
+        c->DiagnosticCommand(confSet("motor_position.rotor_to_output_ratio", 1.0 / m.reduction));
+        c->DiagnosticCommand(confSet("servo.pid_position.kp", m.kp));
+        c->DiagnosticCommand("conf set servo.pid_position.ki 0");
+        c->DiagnosticCommand(confSet("servo.pid_position.kd", m.kd));
+        c->DiagnosticCommand(confSet("servopos.position_min", m.position_min));
+        c->DiagnosticCommand(confSet("servopos.position_max", m.position_max));
+        // SetStop clears any latched fault; zeroing must happen after so limits are measured from here
         c->SetStop();
-        ++i;
+        if (config.moteus.zero_on_start) {
+            moteus::OutputExact::Command zero;
+            zero.position = 0.0;
+            c->SetOutputExact(zero);
+        }
     }
 };
+
+std::string HapticWristImpl::confSet(const std::string& key, double value) {
+    std::ostringstream ostr;
+    ostr << "conf set " << key << " ";
+    if (std::isnan(value)) {
+        ostr << "nan";
+    } else {
+        ostr << value;
+    }
+    return ostr.str();
+}
 
 HapticWristImpl::~HapticWristImpl() {
     stop();
@@ -129,6 +160,28 @@ void HapticWristImpl::hold(bool hold) {
         // Release control
         control_mode_.store(ControlMode::NONE);
     }
+}
+
+void HapticWristImpl::holdAux(bool hold) {
+    boost::lock_guard<boost::mutex> lock(set_mutex_);
+    if (hold) {
+        aux_position_des_ = getAuxPosition();
+    }
+    aux_hold_.store(hold);
+}
+
+void HapticWristImpl::followAux(bool follow) {
+    aux_follow_.store(follow);
+}
+
+void HapticWristImpl::setAuxSqueezeTorque(double torque) {
+    boost::lock_guard<boost::mutex> lock(set_mutex_);
+    aux_torque_ff_ = follow_cfg_.squeeze_sign * torque;
+}
+
+void HapticWristImpl::setAuxTorque(double torque) {
+    boost::lock_guard<boost::mutex> lock(set_mutex_);
+    aux_torque_ff_ = torque;
 }
 
 void HapticWristImpl::setWristToBase(const Eigen::Matrix4d& transform) {
@@ -186,23 +239,83 @@ void HapticWristImpl::stop() {
     }
 }
 
+bool HapticWristImpl::isRunning() const {
+    return running_.load();
+}
+
 // --- Main Control Loop ---
 bool HapticWristImpl::entryPoint() {
     while (running_.load()) {
 
         const auto loop_start_time = std::chrono::steady_clock::now();
         jt_type total_joint_torques = jt_type::Zero();
+        std::vector<double> des_motor_pos(controllers_.size(), std::numeric_limits<double>::quiet_NaN());
         
         // --- State Snapshot ---
         jp_type current_pos;
         jv_type current_vel;
         Eigen::Quaterniond current_orientation;
+        double current_aux_pos;
+        double current_aux_vel;
         {
             boost::shared_lock<boost::shared_mutex> lock(state_mutex_);
             current_pos = handle_theta_;
             current_vel = handle_dtheta_;
             current_orientation = handle_orientation_;
+            current_aux_pos = aux_theta_;
+            current_aux_vel = aux_dtheta_;
         }
+
+        // --- Auxiliary (trigger) hold ---
+        double aux_torque;
+        {
+            boost::lock_guard<boost::mutex> lock(set_mutex_);
+            aux_torque = aux_torque_ff_;
+        }
+        // haptic feedforward often arrives in steps from slower loops (gripper ~50 Hz)
+        aux_torque_ff_filt_ += 0.1 * (aux_torque - aux_torque_ff_filt_);
+        aux_torque = aux_torque_ff_filt_;
+        const bool aux_follow = aux_follow_.load() && aux_follow_offset_valid_;
+        double aux_kp_scale = 1.0;
+        double aux_vel_des = 0.0;
+        if (aux_follow || aux_hold_.load()) {
+            double aux_des;
+            if (aux_follow) {
+                // blend 0 = J3 slow (light squeeze spring), 1 = J3 fast (firm spring so the trigger keeps up)
+                j3_vel_filt_ += 0.2 * (current_vel(2) - j3_vel_filt_);
+                j3_speed_filt_ += 0.15 * (std::abs(current_vel(2)) - j3_speed_filt_);
+                const double blend_raw = std::min(1.0, std::max(0.0, (j3_speed_filt_ - follow_cfg_.slow_velocity) /
+                                                                       (follow_cfg_.fast_velocity - follow_cfg_.slow_velocity)));
+                // ease stiffness changes so brief J3 motion (e.g. from the squeeze itself) doesn't jolt the trigger
+                blend_filt_ += 0.05 * (blend_raw - blend_filt_);
+                const int sgn = follow_cfg_.squeeze_sign;
+                const double base = current_pos(2) + aux_follow_offset_;
+                const double squeeze = std::max(0.0, sgn * (current_aux_pos - base));
+                aux_des = base;
+                aux_vel_des = j3_vel_filt_;
+                if (squeeze > 0.0) {
+                    aux_kp_scale = follow_cfg_.squeeze_kp_scale +
+                                   blend_filt_ * (follow_cfg_.squeeze_kp_scale_fast - follow_cfg_.squeeze_kp_scale);
+                    // preload beats gearbox friction so a released trigger returns; faded in to avoid chatter at rest
+                    aux_torque -= sgn * follow_cfg_.squeeze_preload * std::min(1.0, squeeze / 0.01);
+                }
+                boost::unique_lock<boost::shared_mutex> lock(state_mutex_);
+                aux_squeeze_ = squeeze;
+            } else {
+                boost::lock_guard<boost::mutex> lock(set_mutex_);
+                aux_des = aux_position_des_;
+            }
+            if (firmware_hold_) {
+                if (des_motor_pos.size() > kNumWristMotors) {
+                    des_motor_pos[kNumWristMotors] = aux_des / radiansPerRotation;
+                }
+            } else {
+                aux_torque += aux_kp_ * aux_kp_scale * (aux_des - current_aux_pos) -
+                              aux_kd_ * (current_aux_vel - aux_vel_des);
+            }
+        }
+        aux_kp_scale_cmd_ = aux_kp_scale;
+        aux_vel_cmd_ = aux_vel_des / radiansPerRotation;
 
         // --- Control Law Calculation ---
         ControlMode current_mode = control_mode_.load();
@@ -213,10 +326,16 @@ bool HapticWristImpl::entryPoint() {
                 local_desired_position = position_des_;
             }
 
-            jt_type joint_position_torque = joint_position_controller_->compute_torque(
-                local_desired_position, current_pos);
-
-            total_joint_torques += joint_position_torque;
+            if (firmware_hold_) {
+                const double rad_per_rev = radiansPerRotation; // local copy: Eigen takes scalars by reference
+                mp_type motor_pos_des = jtmp_matrix_ * local_desired_position / rad_per_rev;
+                for (size_t i = 0; i < kNumWristMotors; ++i) {
+                    des_motor_pos[i] = motor_pos_des(i);
+                }
+            } else {
+                total_joint_torques += joint_position_controller_->compute_torque(
+                    local_desired_position, current_pos);
+            }
 
         } else if (current_mode == ControlMode::ORIENTATION) {
             Eigen::Quaterniond desired_orientation;
@@ -275,7 +394,7 @@ bool HapticWristImpl::entryPoint() {
 
         // --- Command Execution ---
         mt_type motor_torques = jtmp_matrix_ * total_joint_torques;
-        if (executeControl(motor_torques)) {
+        if (executeControl(motor_torques, aux_torque, des_motor_pos)) {
             // A fault occurred, stop the loop
             running_.store(false);
         }
@@ -297,19 +416,27 @@ bool HapticWristImpl::entryPoint() {
         }
     }
 
-    // On exit, brake the motors
-    std::cout << "Control loop stopping. Engaging brake." << std::endl;
+    // On exit, stop the motors so they spin freely (SetBrake would short the windings and leave them stiff)
+    std::cout << "Control loop stopping. Releasing motors." << std::endl;
     for (auto& c : controllers_) {
-        c->SetBrake();
+        c->SetStop();
     }
     return true;
 }
 
 
-bool HapticWristImpl::executeControl(const mt_type& des_motor_torque) {
+bool HapticWristImpl::executeControl(const mt_type& des_motor_torque, double des_aux_torque,
+                                     const std::vector<double>& des_motor_pos) {
     send_frames_.clear();
-    for (size_t i = 0; i < 3; i++) {
-        cmd_.feedforward_torque = des_motor_torque(i);
+    for (size_t i = 0; i < controllers_.size(); i++) {
+        const bool has_target = !std::isnan(des_motor_pos[i]);
+        const bool is_aux = (i == kNumWristMotors);
+        cmd_.position = des_motor_pos[i];
+        cmd_.velocity = (has_target && is_aux) ? aux_vel_cmd_ : 0.0;
+        cmd_.kp_scale = has_target ? (is_aux ? aux_kp_scale_cmd_ : 1.0) : 0.0;
+        cmd_.kd_scale = has_target ? 1.0 : free_kd_scale_;
+        cmd_.feedforward_torque = (i < kNumWristMotors) ? des_motor_torque(i) : des_aux_torque;
+        cmd_.maximum_torque = max_torques_[i];
         send_frames_.push_back(controllers_[i]->MakePosition(cmd_));
     }
 
@@ -321,45 +448,43 @@ bool HapticWristImpl::executeControl(const mt_type& des_motor_torque) {
     // std::cout << "Can period: " << std::chrono::duration_cast<std::chrono::microseconds>(elapsed_time).count() << " us" << std::endl;
 
     // --- Parse Responses and Update State ---
-    auto maybe_servo1 = FindServo(receive_frames_, 1);
-    auto maybe_servo2 = FindServo(receive_frames_, 2);
-    auto maybe_servo3 = FindServo(receive_frames_, 3);
-
-    if (!maybe_servo1 || !maybe_servo2 || !maybe_servo3) {
-        missed_replies_++;
-        if (missed_replies_ > 5) {
-            std::cerr << "ERROR: Servos not responding. Halting." << std::endl;
-            return true; // Return true for error
+    std::vector<moteus::Query::Result> servos;
+    servos.reserve(controllers_.size());
+    for (size_t i = 0; i < controllers_.size(); i++) {
+        auto maybe_servo = FindServo(receive_frames_, controller_ids_[i]);
+        if (!maybe_servo) {
+            missed_replies_++;
+            if (missed_replies_ > 5) {
+                std::cerr << "ERROR: Servos not responding. Halting." << std::endl;
+                return true; // Return true for error
+            }
+            return false;
         }
-        return false;
-    } else {
-        missed_replies_ = 0;
+        servos.push_back(*maybe_servo);
     }
+    missed_replies_ = 0;
 
-    const auto& v1 = *maybe_servo1;
-    const auto& v2 = *maybe_servo2;
-    const auto& v3 = *maybe_servo3;
-
-    if (v1.mode == moteus::Mode::kFault || v2.mode == moteus::Mode::kFault || v3.mode == moteus::Mode::kFault) {
-        std::cerr << "ERROR: Servo fault detected. " 
-                  << "S1:" << v1.fault << " S2:" << v2.fault << " S3:" << v3.fault << std::endl;
+    bool fault = false;
+    for (const auto& v : servos) {
+        fault |= (v.mode == moteus::Mode::kFault);
+    }
+    if (fault) {
+        std::cerr << "ERROR: Servo fault detected.";
+        for (size_t i = 0; i < servos.size(); i++) {
+            std::cerr << " S" << controller_ids_[i] << ":" << static_cast<int>(servos[i].fault);
+        }
+        std::cerr << std::endl;
         return true; // Return true for error
     }
 
     mp_type motor_theta;
-    motor_theta(0) = v1.position * radiansPerRotation;
-    motor_theta(1) = v2.position * radiansPerRotation;
-    motor_theta(2) = v3.position * radiansPerRotation;
-
     mv_type motor_dtheta;
-    motor_dtheta(0) = v1.velocity * radiansPerRotation;
-    motor_dtheta(1) = v2.velocity * radiansPerRotation;
-    motor_dtheta(2) = v3.velocity * radiansPerRotation;
-
     mt_type motor_torque;
-    motor_torque(0) = v1.torque;
-    motor_torque(1) = v2.torque;
-    motor_torque(2) = v3.torque;
+    for (size_t i = 0; i < kNumWristMotors; i++) {
+        motor_theta(i) = servos[i].position * radiansPerRotation;
+        motor_dtheta(i) = servos[i].velocity * radiansPerRotation;
+        motor_torque(i) = servos[i].torque;
+    }
 
 
     // Lock and update the shared state variables
@@ -368,6 +493,14 @@ bool HapticWristImpl::executeControl(const mt_type& des_motor_torque) {
         handle_theta_ = compute_pos(motor_theta);
         handle_dtheta_ = compute_vel(motor_dtheta);
         handle_torque_ = compute_torque(motor_torque);
+        if (servos.size() > kNumWristMotors) {
+            aux_theta_ = servos[kNumWristMotors].position * radiansPerRotation;
+            aux_dtheta_ = servos[kNumWristMotors].velocity * radiansPerRotation;
+            if (!aux_follow_offset_valid_) {
+                aux_follow_offset_ = aux_theta_ - handle_theta_(2);
+                aux_follow_offset_valid_ = true;
+            }
+        }
 
         // Update orientation from new joint positions
         std::array<Kin, 4> kin = kinematics_.eval(handle_theta_);
@@ -395,6 +528,15 @@ jv_type HapticWristImpl::getVelocity() {
 jt_type HapticWristImpl::getTorque() {
     boost::shared_lock<boost::shared_mutex> lock(state_mutex_);
     return handle_torque_;
+}
+double HapticWristImpl::getAuxPosition() {
+    boost::shared_lock<boost::shared_mutex> lock(state_mutex_);
+    return aux_theta_;
+}
+
+double HapticWristImpl::getAuxSqueeze() {
+    boost::shared_lock<boost::shared_mutex> lock(state_mutex_);
+    return aux_squeeze_;
 }
 
 const Kinematics& HapticWristImpl::getKinematics() const {

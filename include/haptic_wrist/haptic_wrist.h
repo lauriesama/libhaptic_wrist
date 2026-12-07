@@ -34,6 +34,11 @@ class HapticWrist {
     void stop();
 
     /**
+     * @return true while the control loop thread is active (false after stop() or a servo fault).
+     */
+    bool isRunning() const;
+
+    /**
      * @brief Provide a desired orientation for the end-effector.
      * The controller will generate torques to achieve this orientation.
      * @param orientation A quaternion representing the desired orientation in the base frame.
@@ -87,6 +92,35 @@ class HapticWrist {
     void hold(bool hold);
 
     /**
+     * @brief Holds or releases the auxiliary (trigger) motor independently of the wrist joints.
+     * @param hold If true, captures the current trigger position and holds it.
+     */
+    void holdAux(bool hold);
+
+    /**
+     * @brief Makes the auxiliary (trigger) motor track wrist joint 3, keeping the trigger-to-J3 offset
+     * measured at startup (both pointed down). The trigger can be squeezed past that position against a
+     * one-sided spring, lighter while J3 is slow (aux_follow in config). Takes priority over holdAux.
+     */
+    void followAux(bool follow);
+
+    /**
+     * @brief How far the trigger is squeezed past its J3 follow position [rad], >= 0 (see aux_follow in config).
+     */
+    double getAuxSqueeze();
+
+    /**
+     * @brief Like setAuxTorque, but positive is toward more squeeze.
+     */
+    void setAuxSqueezeTorque(double torque);
+
+    /**
+     * @brief Feedforward torque on the auxiliary (trigger) motor [Nm], e.g. for haptic rendering.
+     * Applied every cycle on top of any aux hold until changed; positive is toward increasing angle.
+     */
+    void setAuxTorque(double torque);
+
+    /**
      * @brief Returns the home position.
      * @return Home position [rad]: [Z1, Y2, Z3]
      */
@@ -109,6 +143,12 @@ class HapticWrist {
      * @return Current joint torques [N⋅m]: [T_Z1, T_Y2, T_Z3]
      */
     jt_type getTorque();
+
+    /**
+     * @brief Returns the position of the auxiliary motor (moteus id 4), which is not part of the wrist kinematics.
+     * @return Position [rad]
+     */
+    double getAuxPosition();
 
     /**
      * @brief Pushes back on the trigger based on 0-255 stiffness. The higher the more haptics
